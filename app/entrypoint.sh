@@ -6,6 +6,10 @@ DEMO_MOUNTPOINT="${DEMO_MOUNTPOINT:-/var/log/demo}"
 DEMO_LOG_PATH="${DEMO_LOG_PATH:-${DEMO_MOUNTPOINT}/shared-deleted.log}"
 DEMO_SIZE_MB="${DEMO_SIZE_MB:-64}"
 READY_DIR="${DEMO_READY_DIR:-/tmp/demo-ready}"
+RESERVATION_VOLUME="${RESERVATION_VOLUME:-$DEMO_MOUNTPOINT}"
+RESERVATION_DIR="${RESERVATION_DIR:-.emergency-reserve}"
+
+export RESERVATION_VOLUME RESERVATION_DIR
 
 mkdir -p "$DEMO_MOUNTPOINT" "$READY_DIR"
 rm -f "$READY_DIR"/holder-*.json "$DEMO_LOG_PATH"
@@ -44,6 +48,10 @@ rm -f "$DEMO_LOG_PATH"
 
 export DEMO_MOUNTPOINT DEMO_LOG_PATH DEMO_SIZE_MB
 export DEMO_HOLDER_1_PID DEMO_HOLDER_2_PID
+
+# Dedicated emergency reservation directory on the log volume.  The service
+# creates it lazily too, but doing it here makes the volume layout explicit.
+mkdir -p "$RESERVATION_VOLUME/$RESERVATION_DIR"
 
 echo "Demo deleted log: $DEMO_LOG_PATH"
 echo "Demo holder PIDs: $DEMO_HOLDER_1_PID $DEMO_HOLDER_2_PID"

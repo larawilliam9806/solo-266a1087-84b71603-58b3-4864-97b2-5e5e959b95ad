@@ -12,6 +12,87 @@
 - 名单外持有者会在文件和顶层 `outside_holders` 中列出
 - 复查时检测目标 PID 退出、PID 复用、持有者变化、分配块/占用量变化，并把原评估标记为 `stale`
 - 无法完整枚举持有者或进程身份时返回 `status="unable_to_confirm"` / `confirmable=false` / `unable_to_confirm=true`，消息包含“无法确认”
+- 另提供日志卷应急预留 API：查询卷可用空间/已就绪预留，补足到目标容量，释放并返回实际释放字节；只管理专用目录中本服务创建的文件，支持并发释放与重启恢复
+
+## 应急预留
+
+日志卷写满时，值班员需要腾出一块可立即使用的空间，让日志继续写。服务提供应急预留 API：
+
+- 只管理**指定日志卷的专用目录**中**本服务自己创建**的文件；不碰卷上其他文件，也不碰目录中非本服务命名的文件
+- 可查询日志卷的**可用字节数**和**已就绪的预留字节数**
+- 可把预留**补到指定容量**；补足只为当前缺口分配新空间
+- 预留按 `st_blocks × 512`（实际分配的磁盘块）计量，而非逻辑大小
+- 补足失败不改变已有预留
+- 释放会清空已就绪的预留，并返回**实际释放**的预留字节
+- 即使补足正阻塞在磁盘分配上，释放也能立即完成；释放前已开始的补足**不能再增加**预留，分配结束后新占的块会归还
+- 服务重启后自动恢复盘上已就绪的预留，并清理未完成的补足（pending 文件）
+
+专用目录默认为日志卷下的 `.emergency-reserve`（可用 `RESERVATION_VOLUME` / `RESERVATION_DIR` 配置，compose 已预置）。目录名必须是日志卷内的相对路径，不能是卷根目录，也不能用 `..` 逃出卷外。
+
+### 查询
+
+```bash
+curl -sS 'http://127.0.0.1:8000/reservations?volume=/var/log/demo' | python -m json.tool
+```
+
+关键字段：
+
+```json
+{
+  "volume": "/var/log/demo",
+  "directory": "/var/log/demo/.emergency-reserve",
+  "available_bytes": 1073741824,
+  "free_bytes": 1073741824,
+  "total_bytes": 4294967296,
+  "ready_reserved_bytes": 1048576,
+  "reserved_bytes": 1048576,
+  "ready_reserved_blocks_512": 2048,
+  "ready_file_count": 1,
+  "files": [
+    {
+      "name": "gsb-reserve-ready-...-1.reserve",
+      "allocated_bytes": 1048576,
+      "allocated_blocks_512": 2048,
+      "ready": true
+    }
+  ]
+}
+```
+
+### 补足到指定容量
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/reservations/topup \
+  -H 'Content-Type: application/json' \
+  -d '{"volume":"/var/log/demo","target_bytes":104857600}' | python -m json.tool
+```
+
+- 只分配 `max(0, target_bytes - ready_reserved_bytes)` 的缺口；已达到目标时不会新分配
+- 响应中的 `newly_allocated_bytes` 是本次新增的实际分配字节数，`ready_reserved_bytes` 是补足后的已就绪总量
+- 分配失败返回 `507 reservation_allocation_failed`，已有预留保持不变
+- 也支持 `delta_bytes` / `additional_bytes` 表示在现有预留上再增加多少字节
+
+### 释放
+
+```bash
+curl -sS -X POST 'http://127.0.0.1:8000/reservations/release?volume=/var/log/demo' | python -m json.tool
+```
+
+响应中的 `released_bytes` 是**实际释放**的已就绪预留字节数（逐个文件按释放前的 `st_blocks × 512` 统计），`ready_reserved_bytes` 变为 `0`。专用目录本身保留。
+
+### 并发与重启语义
+
+- 补足在锁外执行实际磁盘分配，释放不等待分配；因此磁盘分配阻塞时释放仍可立即完成
+- 每次释放都会递增 generation；释放前已开始的补足在分配完成后检测到 generation 变化，不再把新块标记为就绪，而是删除并归还
+- 补足按“先全部落到 pending 文件，再统一改为 ready”的顺序执行；分配失败会删除本次所有 pending 文件，已有 ready 预留不受影响
+- 启动时恢复 `gsb-reserve-ready-*` 文件、删除 `gsb-reserve-pending-*` 文件；同一个目录即使由新的进程实例接管也按此规则恢复
+
+### 路径与别名
+
+- 主路径：`GET/POST/PUT/DELETE /reservations`，动作也可放在请求体 `action`（`status` / `topup` / `release`）中
+- 子路径：`/reservations/status`、`/reservations/topup`、`/reservations/release`
+- 同时挂载 `/reservation`、`/emergency-reservations`、`/reserve` 等别名，以及 `/api`、`/api/v1` 前缀
+- 请求体也接受 `mountpoint` / `path` 代替 `volume`，`target_mib` / `delta_mib` 代替字节数
 
 ## 快速开始
 
@@ -204,6 +285,10 @@ curl -sS -X POST \
 | `POST/GET /assessments/{id}/recheck` | 复查并比较原快照 |
 | `POST/GET /assessments/{id}/review` | recheck 别名 |
 | `POST/GET /evaluate` | 创建评估的通用别名 |
+| `GET /reservations?volume=...` | 查询卷可用字节数与已就绪预留 |
+| `POST /reservations/topup` | 把预留补足到 `target_bytes` |
+| `POST /reservations/release` | 释放全部已就绪预留并返回实际释放字节 |
+| `DELETE /reservations` | 释放的别名 |
 | `GET /demo` | 发现演示日志、挂载点和两个持有者 PID |
 | `GET /healthz` | 健康检查 |
 

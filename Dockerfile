@@ -9,7 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WATCH_INTERVAL_SECONDS=2 \
     DEMO_MOUNTPOINT=/var/log/demo \
     DEMO_LOG_PATH=/var/log/demo/shared-deleted.log \
-    DEMO_SIZE_MB=64
+    DEMO_SIZE_MB=64 \
+    RESERVATION_VOLUME=/var/log/demo \
+    RESERVATION_DIR=.emergency-reserve
 
 WORKDIR /app
 

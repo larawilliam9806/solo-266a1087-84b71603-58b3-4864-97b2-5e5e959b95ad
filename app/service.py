@@ -8,6 +8,7 @@ import uuid
 from typing import Any
 
 from .procfs import iso_now, read_boot_id, read_pid_identity, scan_deleted_regular_files
+from . import reservation as reservation_api
 
 
 class AssessmentError(Exception):
@@ -844,6 +845,77 @@ class DiskReclamationService:
         return response
 
     # ------------------------------------------------------------------
+    # Emergency reservation support
+    # ------------------------------------------------------------------
+    @staticmethod
+    def parse_reservation_request(payload: Any, query: Any | None = None) -> dict[str, Any]:
+        return reservation_api.parse_request(payload, query)
+
+    @staticmethod
+    def _reservation_params(
+        params: Any = None,
+        *,
+        volume: str | None = None,
+        directory: str | None = None,
+        mountpoint: str | None = None,
+        target_bytes: int | None = None,
+        delta_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Accept either an already-parsed dict or explicit keyword arguments."""
+        if isinstance(params, dict) and (
+            "volume" in params or "directory" in params or "action" in params
+        ):
+            parsed = dict(params)
+        else:
+            payload: dict[str, Any] = {}
+            if isinstance(params, dict):
+                payload.update(params)
+            if mountpoint is not None:
+                payload.setdefault("mountpoint", mountpoint)
+            if volume is not None:
+                payload.setdefault("volume", volume)
+            if directory is not None:
+                payload.setdefault("directory", directory)
+            if target_bytes is not None:
+                payload.setdefault("target_bytes", target_bytes)
+            if delta_bytes is not None:
+                payload.setdefault("delta_bytes", delta_bytes)
+            parsed = reservation_api.parse_request(payload, {})
+        if volume is not None:
+            parsed["volume"] = volume
+        if directory is not None:
+            parsed["directory"] = directory
+        if target_bytes is not None:
+            parsed["target_bytes"] = int(target_bytes)
+        if delta_bytes is not None:
+            parsed["delta_bytes"] = int(delta_bytes)
+        return parsed
+
+    def reservation_status(self, params: Any = None, **kwargs: Any) -> dict[str, Any]:
+        return reservation_api.status(self._reservation_params(params, **kwargs))
+
+    def reservation_topup(self, params: Any = None, **kwargs: Any) -> dict[str, Any]:
+        return reservation_api.topup(self._reservation_params(params, **kwargs))
+
+    def reservation_release(self, params: Any = None, **kwargs: Any) -> dict[str, Any]:
+        return reservation_api.release(self._reservation_params(params, **kwargs))
+
+    def reservation_perform(
+        self, action: str, params: Any = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        return reservation_api.perform(action, self._reservation_params(params, **kwargs))
+
+    # Short aliases for callers that treat this as a reserve service.
+    reserve_status = reservation_status
+    reserve_topup = reservation_topup
+    reserve_release = reservation_release
+    emergency_reserve_status = reservation_status
+    emergency_reserve_topup = reservation_topup
+    emergency_reserve_release = reservation_release
+    reservation_query = reservation_status
+    reservation_usage = reservation_status
+
+    # ------------------------------------------------------------------
     # Demo support
     # ------------------------------------------------------------------
     def demo_info(self) -> dict[str, Any]:
@@ -867,7 +939,7 @@ class DiskReclamationService:
                 if not identity.is_terminated:
                     env_pids.append(pid)
 
-        return {
+        result = {
             "demo": True,
             "mountpoint": mountpoint,
             "log_path": log_path,
@@ -887,3 +959,20 @@ class DiskReclamationService:
                 f"-d '{{\"mountpoint\":\"{mountpoint}\",\"restart_pids\":{holder_pids or env_pids}}}'"
             ),
         }
+        try:
+            reservation = reservation_api.status(
+                reservation_api.parse_request({"volume": mountpoint}, {})
+            )
+            result["reservation"] = {
+                "endpoint": "/reservations",
+                "volume": mountpoint,
+                "directory": reservation["directory"],
+                "available_bytes": reservation["available_bytes"],
+                "ready_reserved_bytes": reservation["ready_reserved_bytes"],
+            }
+            result["reservation_example_curl"] = (
+                f"curl -sS http://127.0.0.1:8000/reservations?volume={mountpoint}"
+            )
+        except Exception:
+            pass
+        return result

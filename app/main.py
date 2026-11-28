@@ -10,8 +10,10 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from .service import AssessmentError, DiskReclamationService
+from .reservation import ReservationError, warm_up_default
 from .ui import HTML_PAGE
 
 app = FastAPI(
@@ -32,6 +34,9 @@ app.add_middleware(
 )
 
 service = DiskReclamationService()
+# Restore any ready emergency reservation left on disk by a previous process
+# and discard incomplete top-ups.  Best effort: failures are retried lazily.
+warm_up_default()
 
 
 def _reap_children_forever() -> None:
@@ -80,6 +85,20 @@ async def assessment_error_handler(_: Request, exc: AssessmentError) -> JSONResp
     )
 
 
+@app.exception_handler(ReservationError)
+async def reservation_error_handler(_: Request, exc: ReservationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": exc.code,
+            "code": exc.code,
+            "message": exc.message,
+            "detail": exc.message,
+            "details": exc.details,
+        },
+    )
+
+
 @app.get("/", include_in_schema=False)
 def root() -> dict[str, Any]:
     return {
@@ -94,11 +113,16 @@ def root() -> dict[str, Any]:
             "get_assessment": "GET /assessments/{id}?live=true",
             "recheck": "POST /assessments/{id}/recheck",
             "list_assessments": "GET /assessments",
+            "reservation_status": "GET /reservations",
+            "reservation_topup": "POST /reservations/topup",
+            "reservation_release": "POST /reservations/release",
         },
         "notes": [
             "Allocated bytes are st_blocks * 512, not logical st_size.",
             "A device:inode is counted once even when multiple PIDs hold it.",
             "If all holders cannot be enumerated, status is unable_to_confirm.",
+            "Emergency reservations only manage service-created files in a dedicated directory on the log volume.",
+            "Reservation bytes are measured by st_blocks * 512; a top-up allocates only the shortfall.",
         ],
     }
 
@@ -216,3 +240,111 @@ async def recheck_by_query(request: Request) -> dict[str, Any]:
     if not assessment_id:
         raise AssessmentError(422, "missing_assessment_id", "请提供 assessment_id 或 id")
     return service.recheck(str(assessment_id))
+
+
+# ----------------------------------------------------------------------
+# Emergency reservation API
+# ----------------------------------------------------------------------
+async def _reservation_body(request: Request) -> Any:
+    if request.method in {"GET", "DELETE"}:
+        return {}
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _reservation_params(payload: Any, request: Request) -> dict[str, Any]:
+    return service.parse_reservation_request(payload, request.query_params)
+
+
+async def _reservation_dispatch(request: Request) -> dict[str, Any]:
+    payload = await _reservation_body(request)
+    params = _reservation_params(payload, request)
+    action = params.get("action")
+    if action is None:
+        if request.method == "DELETE":
+            action = "release"
+        elif params.get("target_bytes") is not None or params.get("delta_bytes") is not None:
+            action = "topup"
+        else:
+            action = "status"
+    # Disk allocation can block for a long time.  Run it in the threadpool so
+    # the event loop remains able to serve a concurrent release request.
+    result = await run_in_threadpool(service.reservation_perform, action, params)
+    result.setdefault("action", action)
+    return result
+
+
+async def _reservation_status(request: Request) -> dict[str, Any]:
+    payload = await _reservation_body(request)
+    params = _reservation_params(payload, request)
+    return await run_in_threadpool(service.reservation_status, params)
+
+
+async def _reservation_topup(request: Request) -> dict[str, Any]:
+    payload = await _reservation_body(request)
+    params = _reservation_params(payload, request)
+    return await run_in_threadpool(service.reservation_topup, params)
+
+
+async def _reservation_release(request: Request) -> dict[str, Any]:
+    payload = await _reservation_body(request)
+    params = _reservation_params(payload, request)
+    return await run_in_threadpool(service.reservation_release, params)
+
+
+_RESERVATION_BASES = (
+    "/reservations",
+    "/reservation",
+    "/emergency-reservations",
+    "/emergency-reservation",
+    "/emergency-reserve",
+    "/emergency-reserves",
+    "/reserve",
+    "/reserves",
+    "/reserved-space",
+    "/disk/reservations",
+    "/space/reservations",
+)
+# These bases also expose the explicit /status, /topup and /release subpaths.
+_RESERVATION_DETAILED_BASES = {"/reservations", "/reservation"}
+_RESERVATION_PREFIXES = ("", "/api", "/api/v1")
+
+for _prefix in _RESERVATION_PREFIXES:
+    for _base in _RESERVATION_BASES:
+        _path = _prefix + _base
+        app.add_api_route(
+            _path,
+            _reservation_dispatch,
+            methods=["GET", "POST", "PUT", "DELETE"],
+            include_in_schema=_path == "/reservations",
+            name="reservation_dispatch",
+        )
+        if _base not in _RESERVATION_DETAILED_BASES:
+            continue
+        for _alias in ("/status", "/state", "/available", "/usage", "/info", "/ready"):
+            app.add_api_route(
+                _path + _alias,
+                _reservation_status,
+                methods=["GET", "POST"],
+                include_in_schema=False,
+                name="reservation_status",
+            )
+        for _alias in ("/topup", "/top-up", "/top_up", "/fill", "/replenish", "/reserve", "/increase", "/add", "/grow", "/extend"):
+            app.add_api_route(
+                _path + _alias,
+                _reservation_topup,
+                methods=["POST", "PUT", "GET"],
+                include_in_schema=False,
+                name="reservation_topup",
+            )
+        for _alias in ("/release", "/free", "/clear", "/purge", "/deallocate"):
+            app.add_api_route(
+                _path + _alias,
+                _reservation_release,
+                methods=["POST", "DELETE", "GET"],
+                include_in_schema=False,
+                name="reservation_release",
+            )

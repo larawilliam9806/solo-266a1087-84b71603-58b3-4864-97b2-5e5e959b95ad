@@ -21,6 +21,10 @@ services:
       DEMO_MOUNTPOINT: /var/log/demo
       DEMO_LOG_PATH: /var/log/demo/shared-deleted.log
       DEMO_SIZE_MB: "64"
+      # Emergency reservation: only files this service creates inside the
+      # dedicated directory on the log volume are managed.
+      RESERVATION_VOLUME: /var/log/demo
+      RESERVATION_DIR: .emergency-reserve
     volumes:
       - demo-logs:/var/log/demo
     healthcheck:

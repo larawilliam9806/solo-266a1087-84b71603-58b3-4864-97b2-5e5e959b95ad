@@ -50,6 +50,23 @@ HTML_PAGE = """<!doctype html>
 
   <div id="summary" class="card" hidden></div>
   <div id="files" class="card" hidden></div>
+
+  <div class="card">
+    <h2>应急预留</h2>
+    <div class="muted">仅管理日志卷专用目录中本服务自己创建的文件；预留按 <code>st_blocks × 512</code> 实际分配块计量。</div>
+    <label for="reserveVolume">日志卷</label>
+    <input id="reserveVolume" type="text" value="/var/log/demo" />
+    <label for="reserveTarget">目标预留容量（字节）</label>
+    <input id="reserveTarget" type="text" value="1048576" />
+    <div>
+      <button onclick="reserveStatus()">查询可用/已预留</button>
+      <button onclick="reserveTopup()">补足到目标容量</button>
+      <button class="danger" onclick="reserveRelease()">释放全部预留</button>
+    </div>
+    <div id="reserveMessage" class="muted"></div>
+    <pre id="reserveJson">尚无预留请求。</pre>
+  </div>
+
   <div class="card">
     <strong>原始 JSON</strong>
     <pre id="json">尚未发起请求。</pre>
@@ -95,6 +112,7 @@ async function createAssessment() {
     mountpoint: document.getElementById('mountpoint').value.trim(),
     restart_pids: pidTextToList(document.getElementById('pids').value)
   };
+  document.getElementById('reserveVolume').value = body.mountpoint || '/var/log/demo';
   setMessage('正在扫描 /proc ...');
   const r = await fetch('/assessments', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
   const d = await r.json();
@@ -176,6 +194,58 @@ function renderFiles(files) {
     <td>${(f.not_counted_reasons||[]).join('<br/>') || '—'}</td>
   </tr>`).join('')}
   </tbody></table>`;
+}
+
+async function reserveRequest(path, options) {
+  setReserveMessage('正在请求 ...');
+  try {
+    const r = await fetch(path, options || {});
+    const d = await r.json();
+    document.getElementById('reserveJson').textContent = JSON.stringify(d, null, 2);
+    if (!r.ok) {
+      setReserveMessage(d.message || `请求失败：${r.status}`, true);
+      return null;
+    }
+    setReserveMessage(d.message || '完成');
+    return d;
+  } catch (e) {
+    setReserveMessage(`请求失败：${e}`, true);
+    return null;
+  }
+}
+
+function setReserveMessage(text, isError) {
+  const el = document.getElementById('reserveMessage');
+  el.textContent = text || '';
+  el.style.color = isError ? '#dc2626' : '';
+}
+
+function reserveVolume() {
+  return document.getElementById('reserveVolume').value.trim() || '/var/log/demo';
+}
+
+async function reserveStatus() {
+  const d = await reserveRequest(`/reservations?volume=${encodeURIComponent(reserveVolume())}`);
+  if (d) {
+    setReserveMessage(`卷可用 ${fmtBytes(d.available_bytes)}；已就绪预留 ${fmtBytes(d.ready_reserved_bytes)}`);
+  }
+}
+
+async function reserveTopup() {
+  const target = Number(document.getElementById('reserveTarget').value);
+  if (!Number.isInteger(target) || target < 0) {
+    setReserveMessage('目标容量必须是非负整数字节数', true);
+    return;
+  }
+  await reserveRequest('/reservations/topup', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({volume: reserveVolume(), target_bytes: target})
+  });
+}
+
+async function reserveRelease() {
+  await reserveRequest(`/reservations/release?volume=${encodeURIComponent(reserveVolume())}`, {method: 'POST'});
 }
 
 fillDemo();
